@@ -1,0 +1,139 @@
+# Fork-only experiment, not for upstream: why does the nightly-test build die?
+# Same steps as nightly-test (1-5) and nightly-coverage (6-7) up to "Build project";
+# each variant changes only the memory-related settings. Variants 4 and 7 are the fix.
+# sccache is off so that every variant compiles everything.
+name: Repro nightly build memory
+
+on:
+  push:
+    branches: [repro/nightly-oom]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repro-nightly-oom
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository != 'kvcache-ai/Mooncake'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 1-as-nightly
+            swap: false
+            args: ''
+          - name: 2-swap
+            swap: true
+            args: ''
+          - name: 3-no-debug-symbols
+            swap: false
+            args: -DENABLE_DEBUG_SYMBOLS=OFF
+          - name: 4-swap-no-debug-symbols
+            swap: true
+            args: -DENABLE_DEBUG_SYMBOLS=OFF
+          - name: 5-as-pr-ci
+            swap: true
+            lld: true
+            args: >-
+              -DENABLE_DEBUG_SYMBOLS=OFF
+              -DMOONCAKE_RELEASE_OPT_LEVEL=2
+              -DBUILD_EXAMPLES=OFF
+              -DCMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake
+          - name: 6-coverage-as-nightly
+            swap: false
+            coverage: true
+          - name: 7-coverage-swap
+            swap: true
+            coverage: true
+    env:
+      CI: "true"
+      CXXFLAGS: ${{ matrix.coverage && '--coverage' || '' }}
+      CFLAGS: ${{ matrix.coverage && '--coverage' || '' }}
+      LDFLAGS: ${{ matrix.coverage && '--coverage' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android
+          df -h
+
+      - name: Set up swap space
+        if: matrix.swap
+        uses: ./.github/actions/setup-swap
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: '12.8.1'
+          linux-local-args: '["--toolkit"]'
+          method: 'network'
+          sub-packages: '["nvcc"]'
+
+      - name: Install build utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.lld && 'lld' || '' }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt update -y
+          sudo env "MOONCAKE_GO_PATH_FILE=$GITHUB_PATH" bash -x dependencies.sh -y
+
+      - name: Configure project with coverage support
+        if: matrix.coverage
+        run: |
+          mkdir build
+          cd build
+          cmake -G Ninja .. -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DENABLE_ASAN=ON -DENABLE_SCCACHE=OFF -DCMAKE_BUILD_TYPE=Debug -DENABLE_DEBUG_SYMBOLS=OFF
+
+      - name: Configure project
+        if: '!matrix.coverage'
+        run: |
+          mkdir build && cd build
+          cmake -G Ninja .. \
+            -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DUSE_CUDA=ON \
+            -DWITH_P2P_STORE=ON -DWITH_CONDUCTOR=ON \
+            -DSTORE_USE_ETCD=ON -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_UNIT_TESTS=ON -DENABLE_SCCACHE=OFF ${{ matrix.args }}
+
+      - name: Build project
+        run: |
+          .github/repro/build_in_cgroup.sh "$RUNNER_TEMP/memory.csv" \
+            cmake --build build -j"$(nproc)"
+
+      - name: Report memory
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            .github/repro/memwatch.py report "$RUNNER_TEMP/memory.csv"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo dmesg | grep -iE "out of memory|oom-kill|killed process" | tail -20 || true
+          du -sh build || true; df -h /
+
+      - name: Upload samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/memory.csv
+            build/.ninja_log
+          include-hidden-files: true
